@@ -509,8 +509,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                         </label>
                     </div>
                     <div class="control-item" id="interval-container" style="margin-top: 1rem;">
-                        <label for="interval-slider">Interval: <span id="interval-val">1.0</span>s</label>
-                        <input type="range" id="interval-slider" min="0.2" max="5.0" step="0.1" value="1.0" oninput="updateInterval(this.value)">
+                        <label>Update Mode: <span id="interval-val" style="color: #38bdf8; font-weight: 600;">Real-time (SSE)</span></label>
                     </div>
                     <div class="btn-group" style="margin-top: 1.25rem;">
                         <button class="btn btn-secondary" onclick="resetView()">Reset View</button>
@@ -557,8 +556,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         let rotationAngle = 0;
         let vFlip = false;
         let autoRefresh = true;
-        let refreshInterval = 1000;
-        let refreshTimer = null;
+        let eventSource = null;
         let isFirstLoad = true;
 
         // Color palettes mapping function
@@ -840,6 +838,48 @@ HTML_TEMPLATE = """<!DOCTYPE html>
             statusText.textContent = 'OFFLINE';
         }
 
+        // Stream API (SSE)
+        function startStreaming() {
+            if (eventSource) return;
+            eventSource = new EventSource('/api/map/stream');
+            eventSource.onmessage = function(event) {
+                try {
+                    const data = JSON.parse(event.data);
+                    if (data.status === 'online') {
+                        statusDot.className = 'status-dot online';
+                        statusText.textContent = 'ONLINE';
+                        
+                        rawMapData = data;
+                        mapResolution = data.resolution;
+                        
+                        renderMapToOffscreen(data);
+                        updateStats(data);
+                        
+                        if (isFirstLoad) {
+                            centerMap(data.width, data.height);
+                            isFirstLoad = false;
+                        }
+                        draw();
+                    } else {
+                        setOffline();
+                    }
+                } catch (e) {
+                    console.error("Error parsing SSE data", e);
+                }
+            };
+            eventSource.onerror = function(err) {
+                console.warn("EventSource connection lost, retrying...");
+                setOffline();
+            };
+        }
+
+        function stopStreaming() {
+            if (eventSource) {
+                eventSource.close();
+                eventSource = null;
+            }
+        }
+
         // Event callbacks for Settings controls
         function changeColormap() {
             if (rawMapData) {
@@ -861,37 +901,13 @@ HTML_TEMPLATE = """<!DOCTYPE html>
 
         function toggleRefresh() {
             autoRefresh = document.getElementById('refresh-checkbox').checked;
-            const container = document.getElementById('interval-container');
             if (autoRefresh) {
-                container.style.opacity = '1';
-                container.style.pointerEvents = 'auto';
-                startTimer();
+                startStreaming();
             } else {
-                container.style.opacity = '0.4';
-                container.style.pointerEvents = 'none';
-                stopTimer();
+                stopStreaming();
             }
         }
 
-        function updateInterval(val) {
-            document.getElementById('interval-val').textContent = val;
-            refreshInterval = parseFloat(val) * 1000;
-            if (autoRefresh) {
-                stopTimer();
-                startTimer();
-            }
-        }
-
-        function startTimer() {
-            refreshTimer = setInterval(fetchData, refreshInterval);
-        }
-
-        function stopTimer() {
-            if (refreshTimer) {
-                clearInterval(refreshTimer);
-                refreshTimer = null;
-            }
-        }
 
         function exportMapImage() {
             if (!offscreenCanvas) return;
@@ -904,7 +920,9 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         // Initialize App
         resizeCanvas();
         fetchData();
-        startTimer();
+        if (autoRefresh) {
+            startStreaming();
+        }
     </script>
 </body>
 </html>
@@ -993,6 +1011,51 @@ def run_web_server(file_path, port=8080):
                 self.send_header('Connection', 'close')
                 self.end_headers()
                 self.wfile.write(response_data)
+            elif self.path == '/api/map/stream':
+                self.send_response(200)
+                self.send_header('Content-type', 'text/event-stream')
+                self.send_header('Cache-Control', 'no-cache')
+                self.send_header('Connection', 'keep-alive')
+                self.send_header('Access-Control-Allow-Origin', '*')
+                self.end_headers()
+                
+                last_mtime = 0
+                last_ping = time.time()
+                try:
+                    while True:
+                        now = time.time()
+                        # Send keep-alive comment every 10 seconds
+                        if now - last_ping > 10.0:
+                            try:
+                                self.wfile.write(b": ping\n\n")
+                                self.wfile.flush()
+                            except (ConnectionResetError, BrokenPipeError, OSError):
+                                break
+                            last_ping = now
+                            
+                        if os.path.exists(FILE_PATH):
+                            try:
+                                mtime = os.path.getmtime(FILE_PATH)
+                                if mtime != last_mtime:
+                                    last_mtime = mtime
+                                    map_data = read_map_data(FILE_PATH)
+                                    if map_data is not None:
+                                        response_dict = {
+                                            "status": "online",
+                                            "width": map_data["width"],
+                                            "height": map_data["height"],
+                                            "resolution": map_data["resolution"],
+                                            "map_load_time": map_data["map_load_time"],
+                                            "data": map_data["data"]
+                                        }
+                                        data_str = json.dumps(response_dict)
+                                        self.wfile.write(f"data: {data_str}\n\n".encode('utf-8'))
+                                        self.wfile.flush()
+                            except Exception as e:
+                                pass
+                        time.sleep(0.05)
+                except (ConnectionResetError, BrokenPipeError, OSError):
+                    pass
             else:
                 self.send_response(404)
                 self.send_header('Connection', 'close')
@@ -1000,9 +1063,9 @@ def run_web_server(file_path, port=8080):
 
     server_address = ('', port)
     # Allow address reuse to avoid port blocking on restart
-    socketserver.TCPServer.allow_reuse_address = True
+    socketserver.ThreadingTCPServer.allow_reuse_address = True
     try:
-        with socketserver.TCPServer(server_address, MapHTTPRequestHandler) as httpd:
+        with socketserver.ThreadingTCPServer(server_address, MapHTTPRequestHandler) as httpd:
             print(f"==================================================")
             print(f" mROS 2 Web Map Visualizer is running!")
             print(f" Open your browser and visit:")
