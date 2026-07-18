@@ -31,7 +31,7 @@ set(apl_LIBS
 	${PROJECT_SOURCE_DIR}/third_party/lib/libcairo.a
 	${PROJECT_SOURCE_DIR}/third_party/lib/libpixman-1.a
 	${CARTOGRAPHER_LIBRARY_ROOT}/wasi/boost/libboost_iostreams-noexcept.a
-	${CARTOGRAPHER_LIBRARY_ROOT}/wasi/zlib/libz.a
+	${ZLIB_LIBRARY}
 )
 
 # Cartographer/Cairo/Boost(noexcept) require building without exceptions/RTTI
