@@ -18,7 +18,7 @@ set(apl_INCLUDES
 	${_OGN}/carto-wasm/shim            # cartographer/glog/absl shims
 	${CARTOGRAPHER_ROOT}               # real headers (only common/port.h reached)
 	/usr/include/eigen3                # Eigen (header-only)
-	${CARTOGRAPHER_LIBRARY_ROOT}/wasi/boost   # boost aggregated headers
+	${CARTOGRAPHER_LIBRARY_ROOT}/wasi/boost-headers # reproducible Boost headers
 	${CARTOGRAPHER_LIBRARY_ROOT}/wasi/zlib    # zlib.h
 	${_OGN}/carto-wasm/cairo-inc       # "cairo/cairo.h" spelling
 )
