@@ -21,8 +21,6 @@ set(apl_INCLUDES
 	$ENV{HOME}/cartographer-library/wasi/boost   # boost aggregated headers
 	$ENV{HOME}/cartographer-library/wasi/zlib    # zlib.h
 	${_OGN}/carto-wasm/cairo-inc       # "cairo/cairo.h" spelling
-	$ENV{HOME}/cairo/src
-	$ENV{HOME}/cairo/_wasi/src         # generated cairo-features.h
 )
 
 set(apl_SYSTEM_INCLUDES
@@ -30,8 +28,8 @@ set(apl_SYSTEM_INCLUDES
 )
 
 set(apl_LIBS
-	$ENV{HOME}/cairo/_wasi/src/libcairo.a
-	$ENV{HOME}/pixman/_wasi/pixman/libpixman-1.a
+	${PROJECT_SOURCE_DIR}/third_party/lib/libcairo.a
+	${PROJECT_SOURCE_DIR}/third_party/lib/libpixman-1.a
 	$ENV{HOME}/cartographer-library/wasi/boost/libboost_iostreams-noexcept.a
 	$ENV{HOME}/cartographer-library/wasi/zlib/libz.a
 )

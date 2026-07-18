@@ -10,6 +10,8 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <unistd.h>
+#include <chrono>
+#include <atomic>
 #include <map>
 #include <set>
 #include "std_msgs/msg/u_int8_multi_array.hpp"
@@ -72,10 +74,81 @@ void handleSubmapListWrapper(cartographer_ros_msgs::msg::SubmapList *msg)
 // 出力ファイルの fd。main 冒頭（socket/スレッド起動前＝path_open が安全な時点）で
 // 1回だけ open し、DrawAndPublish では write で上書きする。
 int g_out_fd = -1;
+int g_health_fd = -1;
+std::mutex g_health_mutex;
+
+// Keep the transport/service/publish pipeline observable even when an old map
+// continues to be written.  Each counter is advanced only after its stage has
+// completed, so the last changing counter identifies where processing stopped.
+std::atomic<uint64_t> g_submap_list_callbacks{0};
+std::atomic<uint64_t> g_service_requests{0};
+std::atomic<uint64_t> g_service_replies{0};
+std::atomic<uint64_t> g_service_timeouts{0};
+std::atomic<uint64_t> g_service_deserialized{0};
+std::atomic<uint64_t> g_textures_applied{0};
+std::atomic<uint64_t> g_grid_files_written{0};
+std::atomic<size_t> g_last_service_reply_bytes{0};
+
+void WriteHealthSnapshot(const char *stage)
+{
+  if (g_health_fd < 0)
+  {
+    return;
+  }
+
+  char health[512];
+  const int written = snprintf(
+      health, sizeof(health),
+      "stage=%s\n"
+      "tick_ms=%u\n"
+      "submap_list_callbacks=%llu\n"
+      "service_requests=%llu\n"
+      "service_replies=%llu\n"
+      "service_timeouts=%llu\n"
+      "service_deserialized=%llu\n"
+      "textures_applied=%llu\n"
+      "grid_files_written=%llu\n"
+      "last_service_reply_bytes=%zu\n",
+      stage, static_cast<unsigned>(osKernelGetTickCount()),
+      static_cast<unsigned long long>(g_submap_list_callbacks.load()),
+      static_cast<unsigned long long>(g_service_requests.load()),
+      static_cast<unsigned long long>(g_service_replies.load()),
+      static_cast<unsigned long long>(g_service_timeouts.load()),
+      static_cast<unsigned long long>(g_service_deserialized.load()),
+      static_cast<unsigned long long>(g_textures_applied.load()),
+      static_cast<unsigned long long>(g_grid_files_written.load()),
+      g_last_service_reply_bytes.load());
+  if (written <= 0)
+  {
+    return;
+  }
+
+  std::lock_guard<std::mutex> lock(g_health_mutex);
+  lseek(g_health_fd, 0, SEEK_SET);
+  ftruncate(g_health_fd, 0);
+  size_t offset = 0;
+  const size_t length = static_cast<size_t>(written);
+  while (offset < length)
+  {
+    const ssize_t n = write(g_health_fd, health + offset, length - offset);
+    if (n <= 0)
+    {
+      return;
+    }
+    offset += static_cast<size_t>(n);
+  }
+  fsync(g_health_fd);
+}
 
 /*クラス内変数の定義*/
 absl::Mutex mutex_;
 std::map<SubmapId, SubmapSlice> submap_slices_ GUARDED_BY(mutex_);
+// TextureはSubmapListよりはるかに低頻度で取得する。poseは毎回更新するが、
+// 同じ（または古い）versionへのSubmapQueryは送らない。
+std::map<SubmapId, int> fetched_submap_versions_ GUARDED_BY(mutex_);
+std::map<SubmapId, std::chrono::steady_clock::time_point> last_submap_query_times_
+    GUARDED_BY(mutex_);
+const std::chrono::milliseconds kSubmapQueryMinInterval(1000);
 std::string last_frame_id_;
 // rclcpp::Time last_timestamp_;
 uint32_t last_timestamp_;
@@ -92,7 +165,6 @@ cartographer::transform::Rigid3d ToRigid3d(const geometry_msgs::msg::Pose &pose)
 std::unique_ptr<::cartographer::io::SubmapTextures> FetchSubmapTextures(
     const ::cartographer::mapping::SubmapId &submap_id,
     mros2::Publisher client,
-    mros2::Node node,
     const std::chrono::milliseconds timeout)
 {
   /*FetchSubmapTextures*/
@@ -105,15 +177,36 @@ std::unique_ptr<::cartographer::io::SubmapTextures> FetchSubmapTextures(
   // msg->submap[i].trajectory_id;
   printf("service client msg: [submap_id] trajectory_id: '%d' + submap_index: '%d'\r\n", submap_id.trajectory_id, submap_id.submap_index);
 
-  auto response = client.async_send_request(msg_req);
-  // // osDelay(1000);
+  uint32_t request_id = 0;
+  auto response = client.async_send_request(msg_req, &request_id);
+  g_service_requests.fetch_add(1);
+  WriteHealthSnapshot("service_request_sent");
   printf("future.get() start\r\n");
-  mros2::spin_until_future_complete(node, &response); // タイムアウトを設定できるようにする？
+  if (response.wait_for(timeout) != std::future_status::ready)
+  {
+    g_service_timeouts.fetch_add(1);
+    WriteHealthSnapshot("service_timeout");
+    printf("[FetchSubmapTextures] service timeout: request_id=%u timeout_ms=%lld\n",
+           request_id, static_cast<long long>(timeout.count()));
+    mros2::cancel_service_request(request_id);
+    return nullptr;
+  }
   printf("future.get() end\r\n");
 
   cartographer_ros_msgs::msg::SubmapQuery_Response msg_test;
-
-  msg_test.copyFromBuf(&response.get()[4]);
+  const std::vector<uint8_t> response_frame = response.get();
+  g_service_replies.fetch_add(1);
+  g_last_service_reply_bytes.store(response_frame.size());
+  WriteHealthSnapshot("service_reply_received");
+  if (response_frame.size() < 4)
+  {
+    printf("[FetchSubmapTextures] invalid service response: size=%zu\n",
+           response_frame.size());
+    return nullptr;
+  }
+  msg_test.copyFromBuf(&response_frame[4]);
+  g_service_deserialized.fetch_add(1);
+  WriteHealthSnapshot("service_reply_deserialized");
 
   // check status
   if (msg_test.status.code != 0 ||
@@ -217,10 +310,16 @@ void DrawAndPublish()
   }
 
   // 複数のサブマップを一つのOccupancyGridに描画する
+  printf("[DrawAndPublish] PaintSubmapSlices start: submaps=%zu resolution=%lf\n",
+         submap_slices_.size(), resolution_);
   auto painted_slices = PaintSubmapSlices(submap_slices_, resolution_); // carto依存
+  printf("[DrawAndPublish] PaintSubmapSlices end\n");
+
+  printf("[DrawAndPublish] CreateOccupancyGridMsg start\n");
   std::unique_ptr<nav_msgs::msg::OccupancyGrid> msg_ptr =
       CreateOccupancyGridMsg(painted_slices, resolution_, last_frame_id_,
                              last_timestamp_);
+  printf("[DrawAndPublish] CreateOccupancyGridMsg end\n");
 
   // for width height data
   printf("*** msg_ptr->data[%d]: [", msg_ptr->data.size());
@@ -243,6 +342,7 @@ void DrawAndPublish()
     return;
   }
   // 先に全内容を1本の文字列に組み立てる（write 回数を最小化）
+  printf("[DrawAndPublish] serialize output start\n");
   std::string out;
   out.reserve(msg_ptr->data.size() * 4 + 64);
   out += std::to_string(msg_ptr->info.width);  out += '\n';
@@ -254,7 +354,9 @@ void DrawAndPublish()
     out += ',';
   }
   out += '\n';
+  printf("[DrawAndPublish] serialize output end: bytes=%zu\n", out.size());
 
+  printf("[DrawAndPublish] file overwrite start\n");
   lseek(g_out_fd, 0, SEEK_SET);
   ftruncate(g_out_fd, 0);
   size_t off = 0;
@@ -264,6 +366,9 @@ void DrawAndPublish()
     off += (size_t)n;
   }
   fsync(g_out_fd);
+  printf("[DrawAndPublish] file overwrite end: written=%zu\n", off);
+  g_grid_files_written.fetch_add(1);
+  WriteHealthSnapshot("grid_file_written");
 }
 
 int main(int argc, char *argv[])
@@ -274,6 +379,14 @@ int main(int argc, char *argv[])
   if (g_out_fd < 0) {
     fprintf(stderr, "[occupancy_grid_node] cannot open /tmp/mROS2-data.txt"
             " (errno=%d) -- iwasm を --dir=/tmp 付きで起動しているか確認\n", errno);
+  }
+  g_health_fd = open("/tmp/occupancy_grid_node_health.txt",
+                     O_WRONLY | O_CREAT | O_TRUNC, 0644);
+  if (g_health_fd < 0) {
+    fprintf(stderr, "[occupancy_grid_node] cannot open health file (errno=%d)\n",
+            errno);
+  } else {
+    WriteHealthSnapshot("boot");
   }
 
   netif_wasm_add(NETIF_IPADDR, NETIF_NETMASK);
@@ -292,13 +405,15 @@ int main(int argc, char *argv[])
 
   osDelay(100);
   MROS2_INFO("ready to pub/sub message\r\n");
-  int publish_period_sec = 100;
+  const auto service_timeout = std::chrono::seconds(2);
 
   handleSubmapList =
-      [&node, &client, publish_period_sec](  // submap_slices_ is global; not captured
+      [&client, service_timeout](  // submap_slices_ is global; not captured
           cartographer_ros_msgs::msg::SubmapList *msg)
       -> void
   {
+    g_submap_list_callbacks.fetch_add(1);
+    WriteHealthSnapshot("submap_list_deserialized");
     // osDelay(10);
     absl::MutexLock locker(&mutex_);
 
@@ -343,27 +458,49 @@ int main(int argc, char *argv[])
       // carto依存
       submap_slice.pose = ToRigid3d(submap_msg.pose);
       submap_slice.metadata_version = submap_msg.submap_version;
-      // 既にあるマップはスキップ
-      // if (submap_slice.surface != nullptr &&
-      //     submap_slice.version == submap_msg.submap_version)
-      // {
-      //   continue;
-      // }
+
+      // SubmapListは状態通知として繰り返し来る。poseは上で毎回更新済み
+      // なので、texture queryは未取得または前回取得したtextureより新しい
+      // versionに限る。順序が入れ替わった古い通知もここで無視する。
+      const auto fetched_version = fetched_submap_versions_.find(id);
+      const bool needs_texture =
+          submap_slice.surface == nullptr ||
+          fetched_version == fetched_submap_versions_.end() ||
+          submap_msg.submap_version > fetched_version->second;
+      if (!needs_texture)
+      {
+        ++roop_count;
+        continue;
+      }
+
+      // 移動中はversionが連続して更新され得るため、サービス要求はsubmap
+      // ごとに最大1 Hzとする。次のSubmapListで最新versionをまとめて取得する。
+      const auto now = std::chrono::steady_clock::now();
+      const auto last_query = last_submap_query_times_.find(id);
+      if (last_query != last_submap_query_times_.end() &&
+          now - last_query->second < kSubmapQueryMinInterval)
+      {
+        ++roop_count;
+        continue;
+      }
+      last_submap_query_times_[id] = now;
 
       /*FetchSubmapTextures*/
       auto fetched_textures = FetchSubmapTextures(
-          id, client, node,
-          std::chrono::milliseconds(int(publish_period_sec * 1000)));
+          id, client,
+          service_timeout);
 
       if (fetched_textures == nullptr)
       {
-        printf("----- fetched_textures == nullptr exit handlesunmaplist() -----\n");
-        return;
+        printf("----- fetched_textures == nullptr; retry on a later SubmapList -----\n");
+        ++roop_count;
+        continue;
       }
       // CHECK(!fetched_textures->textures.empty());
       // fetched_textures->versionをprint
       printf("fetched_textures->version: %d\n", fetched_textures->version);
       submap_slice.version = fetched_textures->version;
+      fetched_submap_versions_[id] = fetched_textures->version;
 
       const auto fetched_texture = fetched_textures->textures.begin();
       submap_slice.width = fetched_texture->width;
@@ -376,6 +513,8 @@ int main(int argc, char *argv[])
           fetched_texture->pixels.intensity, fetched_texture->pixels.alpha,
           fetched_texture->width, fetched_texture->height,
           &submap_slice.cairo_data);
+      g_textures_applied.fetch_add(1);
+      WriteHealthSnapshot("texture_applied");
 
       // submap_slice_test.resolution
       printf("[Testing]submap_slice.resolution: %lf\n", submap_slice.resolution);
@@ -397,6 +536,8 @@ int main(int argc, char *argv[])
     for (const auto &id : submap_ids_to_delete)
     {
       submap_slices_.erase(id);
+      fetched_submap_versions_.erase(id);
+      last_submap_query_times_.erase(id);
     }
     last_timestamp_ = msg->nanosec; // msg->header.stamp;
     last_frame_id_ = msg->frame_id; // msg->header.frame_id;

@@ -18,4 +18,4 @@
 // template mros2::Subscriber mros2::Node::create_subscription(std::string topic_name, int qos, void (*fp)(std_msgs::msg::String *));
 // template void mros2::Subscriber::callback_handler<std_msgs::msg::String>(void *callee, const rtps::ReaderCacheChange &cacheChange);
 template mros2::Publisher mros2::Node::create_client<service_msgs::msg::SubmapQuery_client>(std::string topic_name, int qos);
-template std::future<uint8_t *> mros2::Publisher::async_send_request(service_msgs::msg::SubmapQuery_client &msg);
+template std::future<std::vector<uint8_t>> mros2::Publisher::async_send_request(service_msgs::msg::SubmapQuery_client &msg, uint32_t *request_id);
