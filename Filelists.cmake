@@ -16,10 +16,10 @@ set(apl_SRCS
 # (only common/port.h is meant to resolve to the real one).
 set(apl_INCLUDES
 	${_OGN}/carto-wasm/shim            # cartographer/glog/absl shims
-	$ENV{HOME}/cartographer            # real headers (only common/port.h reached)
+	${CARTOGRAPHER_ROOT}               # real headers (only common/port.h reached)
 	/usr/include/eigen3                # Eigen (header-only)
-	$ENV{HOME}/cartographer-library/wasi/boost   # boost aggregated headers
-	$ENV{HOME}/cartographer-library/wasi/zlib    # zlib.h
+	${CARTOGRAPHER_LIBRARY_ROOT}/wasi/boost   # boost aggregated headers
+	${CARTOGRAPHER_LIBRARY_ROOT}/wasi/zlib    # zlib.h
 	${_OGN}/carto-wasm/cairo-inc       # "cairo/cairo.h" spelling
 )
 
@@ -30,8 +30,8 @@ set(apl_SYSTEM_INCLUDES
 set(apl_LIBS
 	${PROJECT_SOURCE_DIR}/third_party/lib/libcairo.a
 	${PROJECT_SOURCE_DIR}/third_party/lib/libpixman-1.a
-	$ENV{HOME}/cartographer-library/wasi/boost/libboost_iostreams-noexcept.a
-	$ENV{HOME}/cartographer-library/wasi/zlib/libz.a
+	${CARTOGRAPHER_LIBRARY_ROOT}/wasi/boost/libboost_iostreams-noexcept.a
+	${CARTOGRAPHER_LIBRARY_ROOT}/wasi/zlib/libz.a
 )
 
 # Cartographer/Cairo/Boost(noexcept) require building without exceptions/RTTI
