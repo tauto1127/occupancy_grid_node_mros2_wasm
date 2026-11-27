@@ -85,6 +85,31 @@ std::atomic<uint64_t> g_service_requests{0};
 std::atomic<uint64_t> g_service_replies{0};
 std::atomic<uint64_t> g_service_timeouts{0};
 std::atomic<uint64_t> g_service_deserialized{0};
+std::atomic<uint64_t> g_current_submap_list_seq{0};
+std::atomic<int32_t> g_current_header_sec{0};
+std::atomic<uint32_t> g_current_header_nanosec{0};
+std::atomic<uint64_t> g_last_map_ready_submap_list_seq{0};
+
+constexpr size_t kMapReadyPayloadBytes = 64;
+
+std::string MakeMapReadyPayload(const int32_t header_sec,
+                                const uint32_t header_nanosec,
+                                const uint64_t submap_list_seq)
+{
+  char prefix[kMapReadyPayloadBytes + 1] = {};
+  const int length = snprintf(prefix, sizeof(prefix),
+                              "E2E1;%011d;%010u;%020llu;OK;",
+                              header_sec, header_nanosec,
+                              static_cast<unsigned long long>(submap_list_seq));
+  if (length < 0 || static_cast<size_t>(length) > kMapReadyPayloadBytes)
+  {
+    return {};
+  }
+
+  std::string payload(prefix, static_cast<size_t>(length));
+  payload.append(kMapReadyPayloadBytes - payload.size(), '_');
+  return payload;
+}
 std::atomic<uint64_t> g_textures_applied{0};
 std::atomic<uint64_t> g_grid_files_written{0};
 std::atomic<size_t> g_last_service_reply_bytes{0};
@@ -300,7 +325,7 @@ std::unique_ptr<nav_msgs::msg::OccupancyGrid> CreateOccupancyGridMsg(
   return occupancy_grid;
 }
 
-void DrawAndPublish()
+void DrawAndPublish(mros2::Publisher &map_ready_pub)
 {
   absl::MutexLock locker(&mutex_); //carto依存
   if (submap_slices_.empty() || last_frame_id_.empty())
@@ -309,11 +334,27 @@ void DrawAndPublish()
     return;
   }
 
+  const uint64_t source_submap_list_seq = g_current_submap_list_seq.load();
+
   // 複数のサブマップを一つのOccupancyGridに描画する
   printf("[DrawAndPublish] PaintSubmapSlices start: submaps=%zu resolution=%lf\n",
          submap_slices_.size(), resolution_);
   auto painted_slices = PaintSubmapSlices(submap_slices_, resolution_); // carto依存
   printf("[DrawAndPublish] PaintSubmapSlices end\n");
+
+  if (source_submap_list_seq != 0 &&
+      g_last_map_ready_submap_list_seq.load() != source_submap_list_seq)
+  {
+    std_msgs::msg::String map_ready;
+    map_ready.data = MakeMapReadyPayload(g_current_header_sec.load(),
+                                         g_current_header_nanosec.load(),
+                                         source_submap_list_seq);
+    if (map_ready.data.size() == kMapReadyPayloadBytes)
+    {
+      map_ready_pub.publish(map_ready);
+      g_last_map_ready_submap_list_seq.store(source_submap_list_seq);
+    }
+  }
 
   printf("[DrawAndPublish] CreateOccupancyGridMsg start\n");
   std::unique_ptr<nav_msgs::msg::OccupancyGrid> msg_ptr =
@@ -400,6 +441,9 @@ int main(int argc, char *argv[])
 
   mros2::Node node = mros2::Node::create_node("mros2_node");
   mros2::Publisher pub = node.create_publisher<nav_msgs::msg::OccupancyGrid>("map", 10);
+  // The relay uses Reliable QoS for this 64-byte completion signal.
+  mros2::Publisher map_ready_pub =
+      node.create_publisher<std_msgs::msg::String>("map_ready_64b", 10, true);
   mros2::Publisher client = node.create_client<service_msgs::msg::SubmapQuery_client>("submap_query", 10);
   // mros2::Publisher pub = node.create_publisher<std_msgs::msg::Int64>("add_two_ints", 10);
 
@@ -412,7 +456,7 @@ int main(int argc, char *argv[])
           cartographer_ros_msgs::msg::SubmapList *msg)
       -> void
   {
-    g_submap_list_callbacks.fetch_add(1);
+    const uint64_t submap_list_seq = g_submap_list_callbacks.fetch_add(1) + 1;
     WriteHealthSnapshot("submap_list_deserialized");
     // osDelay(10);
     absl::MutexLock locker(&mutex_);
@@ -541,10 +585,14 @@ int main(int argc, char *argv[])
     }
     last_timestamp_ = msg->nanosec; // msg->header.stamp;
     last_frame_id_ = msg->frame_id; // msg->header.frame_id;
+    g_current_submap_list_seq.store(submap_list_seq);
+    g_current_header_sec.store(msg->sec);
+    g_current_header_nanosec.store(msg->nanosec);
   };
 
   mros2::wait_service(1); // ertps内で照合をmrosgawani
-  mros2::Subscriber sub = node.create_subscription<cartographer_ros_msgs::msg::SubmapList>("submap_list", 10, handleSubmapListWrapper);
+  mros2::Subscriber sub = node.create_subscription<cartographer_ros_msgs::msg::SubmapList>(
+      "submap_list", 10, handleSubmapListWrapper, true);
 
   // osDelay(10000);
 
@@ -559,7 +607,7 @@ int main(int argc, char *argv[])
   for (int i = 0; i < 2000; i++)
   {
     printf("roop_count: %d\n", i);
-    DrawAndPublish();
+    DrawAndPublish(map_ready_pub);
     osDelay(1000);
   }
 
