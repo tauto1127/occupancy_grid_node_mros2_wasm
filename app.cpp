@@ -93,6 +93,65 @@ std::atomic<size_t> g_last_service_reply_bytes{0};
 // A sequence identifies one fully applied SubmapList state.  The metrics CSV
 // uses it to associate a submap query and a later map write with its input.
 std::atomic<uint64_t> g_current_submap_list_seq{0};
+std::atomic<int32_t> g_current_header_sec{0};
+std::atomic<uint32_t> g_current_header_nanosec{0};
+std::atomic<uint64_t> g_last_map_ready_submap_list_seq{0};
+std::atomic<uint64_t> g_current_relay_sequence_id{0};
+std::atomic<bool> g_current_relay_sequence_valid{false};
+
+constexpr size_t kMapReadyPayloadBytes = 64;
+
+bool ParseE2E2RelaySequence(const std::string &frame_id,
+                            uint64_t *relay_sequence_id)
+{
+  constexpr char kPrefix[] = "e2e-seq:";
+  constexpr size_t kSequenceDigits = 20;
+  constexpr size_t kPrefixLength = sizeof(kPrefix) - 1;
+  constexpr size_t kExpectedLength = kPrefixLength + kSequenceDigits;
+  if (relay_sequence_id == nullptr ||
+      (frame_id.size() != kExpectedLength &&
+       frame_id.size() != kExpectedLength + 1) ||
+      frame_id.compare(0, kPrefixLength, kPrefix) != 0)
+  {
+    return false;
+  }
+  if (frame_id.size() == kExpectedLength + 1 &&
+      frame_id[kExpectedLength] != '\0')
+  {
+    return false;
+  }
+
+  uint64_t parsed = 0;
+  for (size_t i = kPrefixLength; i < kExpectedLength; ++i)
+  {
+    const char digit = frame_id[i];
+    if (digit < '0' || digit > '9')
+    {
+      return false;
+    }
+    parsed = parsed * 10 + static_cast<uint64_t>(digit - '0');
+  }
+  *relay_sequence_id = parsed;
+  return true;
+}
+
+std::string MakeMapReadyPayload(const uint64_t relay_sequence_id,
+                                const uint64_t submap_list_seq)
+{
+  char prefix[kMapReadyPayloadBytes + 1] = {};
+  const int length = snprintf(prefix, sizeof(prefix),
+                              "E2E2;%020llu;%020llu;OK;",
+                              static_cast<unsigned long long>(relay_sequence_id),
+                              static_cast<unsigned long long>(submap_list_seq));
+  if (length < 0 || static_cast<size_t>(length) > kMapReadyPayloadBytes)
+  {
+    return {};
+  }
+
+  std::string payload(prefix, static_cast<size_t>(length));
+  payload.append(kMapReadyPayloadBytes - payload.size(), '_');
+  return payload;
+}
 
 void WriteMetric(const char *event, uint64_t submap_list_seq,
                  uint32_t request_id, int trajectory_id, int submap_index,
@@ -352,7 +411,7 @@ std::unique_ptr<nav_msgs::msg::OccupancyGrid> CreateOccupancyGridMsg(
   return occupancy_grid;
 }
 
-void DrawAndPublish()
+void DrawAndPublish(mros2::Publisher &map_ready_pub)
 {
   absl::MutexLock locker(&mutex_); //carto依存
   if (submap_slices_.empty() || last_frame_id_.empty())
@@ -375,6 +434,26 @@ void DrawAndPublish()
   printf("[DrawAndPublish] CreateOccupancyGridMsg end\n");
   WriteMetric("occupancy_grid_generated", source_submap_list_seq, 0, -1, -1,
               msg_ptr->data.size());
+
+  // Return a fixed-size, non-fragmented result notification to the Pi.  The
+  // notification is emitted once per applied SubmapList state, after the map
+  // is available in memory and before the optional file persistence work.
+  const uint64_t relay_sequence_id = g_current_relay_sequence_id.load();
+  const bool is_e2e2_input = g_current_relay_sequence_valid.load();
+  if (is_e2e2_input && source_submap_list_seq != 0 &&
+      g_last_map_ready_submap_list_seq.load() != source_submap_list_seq)
+  {
+    std_msgs::msg::String map_ready;
+    map_ready.data = MakeMapReadyPayload(relay_sequence_id,
+                                         source_submap_list_seq);
+    if (map_ready.data.size() == kMapReadyPayloadBytes)
+    {
+      map_ready_pub.publish(map_ready);
+      g_last_map_ready_submap_list_seq.store(source_submap_list_seq);
+      WriteMetric("map_ready_64b_published", source_submap_list_seq, 0, -1,
+                  -1, map_ready.data.size());
+    }
+  }
 
   // for width height data
   printf("*** msg_ptr->data[%d]: [", msg_ptr->data.size());
@@ -467,12 +546,14 @@ int main(int argc, char *argv[])
 
   mros2::Node node = mros2::Node::create_node("mros2_node");
   mros2::Publisher pub = node.create_publisher<nav_msgs::msg::OccupancyGrid>("map", 10);
+  mros2::Publisher map_ready_pub =
+      node.create_publisher<std_msgs::msg::String>("map_ready_64b", 10);
   mros2::Publisher client = node.create_client<service_msgs::msg::SubmapQuery_client>("submap_query", 10);
   // mros2::Publisher pub = node.create_publisher<std_msgs::msg::Int64>("add_two_ints", 10);
 
   osDelay(100);
   MROS2_INFO("ready to pub/sub message\r\n");
-  const auto service_timeout = std::chrono::seconds(2);
+  const auto service_timeout = std::chrono::seconds(20);
 
   handleSubmapList =
       [&client, service_timeout](  // submap_slices_ is global; not captured
@@ -610,7 +691,14 @@ int main(int argc, char *argv[])
     }
     last_timestamp_ = msg->nanosec; // msg->header.stamp;
     last_frame_id_ = msg->frame_id; // msg->header.frame_id;
+    uint64_t relay_sequence_id = 0;
+    const bool is_e2e2_input =
+        ParseE2E2RelaySequence(msg->frame_id, &relay_sequence_id);
+    g_current_relay_sequence_id.store(relay_sequence_id);
+    g_current_relay_sequence_valid.store(is_e2e2_input);
     g_current_submap_list_seq.store(submap_list_seq);
+    g_current_header_sec.store(msg->sec);
+    g_current_header_nanosec.store(msg->nanosec);
     WriteMetric("submap_list_applied", submap_list_seq, 0, -1, -1,
                 submap_slices_.size());
   };
@@ -631,7 +719,7 @@ int main(int argc, char *argv[])
   for (int i = 0; i < 2000; i++)
   {
     printf("roop_count: %d\n", i);
-    DrawAndPublish();
+    DrawAndPublish(map_ready_pub);
     osDelay(1000);
   }
 

@@ -1,7 +1,8 @@
 
-#include "cartographer_ros_msgs/msg/submap_list.hpp"
 #include "std_msgs/msg/int64.hpp"
+#include "std_msgs/msg/string.hpp"
 #include "nav_msgs/msg/occupancy_grid.hpp"
+#include "cartographer_ros_msgs/msg/submap_list.hpp"
 
 
 template mros2::Publisher mros2::Node::create_publisher<nav_msgs::msg::OccupancyGrid>(std::string topic_name, int qos);
@@ -9,6 +10,9 @@ template void mros2::Publisher::publish(nav_msgs::msg::OccupancyGrid &msg);
 
 template mros2::Publisher mros2::Node::create_publisher<std_msgs::msg::Int64>(std::string topic_name, int qos);
 template void mros2::Publisher::publish(std_msgs::msg::Int64 &msg);
+
+template mros2::Publisher mros2::Node::create_publisher<std_msgs::msg::String>(std::string topic_name, int qos);
+template void mros2::Publisher::publish(std_msgs::msg::String &msg);
 
 
 
