@@ -93,6 +93,33 @@ std::atomic<size_t> g_last_service_reply_bytes{0};
 // A sequence identifies one fully applied SubmapList state.  The metrics CSV
 // uses it to associate a submap query and a later map write with its input.
 std::atomic<uint64_t> g_current_submap_list_seq{0};
+// Completion notice for the latency experiments (E2E1, same format as the
+// WACE 2026 edge build, tauto1127/occupancy_grid_node_mros2_wasm ca8456c):
+// the relay pairs it with the SubmapList by header.stamp.
+std::atomic<int32_t> g_current_header_sec{0};
+std::atomic<uint32_t> g_current_header_nanosec{0};
+std::atomic<uint64_t> g_last_map_ready_submap_list_seq{0};
+
+constexpr size_t kMapReadyPayloadBytes = 64;
+
+std::string MakeMapReadyPayload(const int32_t header_sec,
+                                const uint32_t header_nanosec,
+                                const uint64_t submap_list_seq)
+{
+  char prefix[kMapReadyPayloadBytes + 1] = {};
+  const int length = snprintf(prefix, sizeof(prefix),
+                              "E2E1;%011d;%010u;%020llu;OK;",
+                              header_sec, header_nanosec,
+                              static_cast<unsigned long long>(submap_list_seq));
+  if (length < 0 || static_cast<size_t>(length) > kMapReadyPayloadBytes)
+  {
+    return {};
+  }
+
+  std::string payload(prefix, static_cast<size_t>(length));
+  payload.append(kMapReadyPayloadBytes - payload.size(), '_');
+  return payload;
+}
 
 void WriteMetric(const char *event, uint64_t submap_list_seq,
                  uint32_t request_id, int trajectory_id, int submap_index,
@@ -352,7 +379,7 @@ std::unique_ptr<nav_msgs::msg::OccupancyGrid> CreateOccupancyGridMsg(
   return occupancy_grid;
 }
 
-void DrawAndPublish()
+void DrawAndPublish(mros2::Publisher &map_ready_pub)
 {
   absl::MutexLock locker(&mutex_); //carto依存
   if (submap_slices_.empty() || last_frame_id_.empty())
@@ -367,6 +394,20 @@ void DrawAndPublish()
          submap_slices_.size(), resolution_);
   auto painted_slices = PaintSubmapSlices(submap_slices_, resolution_); // carto依存
   printf("[DrawAndPublish] PaintSubmapSlices end\n");
+
+  if (source_submap_list_seq != 0 &&
+      g_last_map_ready_submap_list_seq.load() != source_submap_list_seq)
+  {
+    std_msgs::msg::String map_ready;
+    map_ready.data = MakeMapReadyPayload(g_current_header_sec.load(),
+                                         g_current_header_nanosec.load(),
+                                         source_submap_list_seq);
+    if (map_ready.data.size() == kMapReadyPayloadBytes)
+    {
+      map_ready_pub.publish(map_ready);
+      g_last_map_ready_submap_list_seq.store(source_submap_list_seq);
+    }
+  }
 
   printf("[DrawAndPublish] CreateOccupancyGridMsg start\n");
   std::unique_ptr<nav_msgs::msg::OccupancyGrid> msg_ptr =
@@ -467,6 +508,10 @@ int main(int argc, char *argv[])
 
   mros2::Node node = mros2::Node::create_node("mros2_node");
   mros2::Publisher pub = node.create_publisher<nav_msgs::msg::OccupancyGrid>("map", 10);
+  // Best Effort: the current mROS 2 publishes Best Effort only, and the relay
+  // subscribes to this 64-byte completion notice with Best Effort too.
+  mros2::Publisher map_ready_pub =
+      node.create_publisher<std_msgs::msg::String>("map_ready_64b", 10);
   mros2::Publisher client = node.create_client<service_msgs::msg::SubmapQuery_client>("submap_query", 10);
   // mros2::Publisher pub = node.create_publisher<std_msgs::msg::Int64>("add_two_ints", 10);
 
@@ -611,6 +656,8 @@ int main(int argc, char *argv[])
     last_timestamp_ = msg->nanosec; // msg->header.stamp;
     last_frame_id_ = msg->frame_id; // msg->header.frame_id;
     g_current_submap_list_seq.store(submap_list_seq);
+    g_current_header_sec.store(msg->sec);
+    g_current_header_nanosec.store(msg->nanosec);
     WriteMetric("submap_list_applied", submap_list_seq, 0, -1, -1,
                 submap_slices_.size());
   };
@@ -631,7 +678,7 @@ int main(int argc, char *argv[])
   for (int i = 0; i < 2000; i++)
   {
     printf("roop_count: %d\n", i);
-    DrawAndPublish();
+    DrawAndPublish(map_ready_pub);
     osDelay(1000);
   }
 
