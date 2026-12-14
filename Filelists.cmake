@@ -51,20 +51,23 @@ if(MROS2_TARGET_WASI)
 	-lwasi-emulated-mman -lwasi-emulated-signal
   )
 else()
-  # Native: the host Cairo (headers dir that contains cairo/cairo.h, and the
-  # shared library), Boost.Iostreams gzip/zlib built natively from the same
+  # Native: Cairo and pixman built natively as static libraries from the same
+  # versions as the WASI ones (build_native_deps.bash), Boost.Iostreams
+  # gzip/zlib built natively from the same
   # Boost 1.74 headers with -fno-exceptions, and zlib built natively from the
   # same source as the WASI libz.a. The real setjmp is available, so the
   # setjmp shim is not used.
   set(NATIVE_CAIRO_INCLUDE_DIR "" CACHE PATH
       "Directory containing cairo/cairo.h for the native build")
   set(NATIVE_CAIRO_LIBRARY "" CACHE FILEPATH
-      "Cairo shared or static library for the native build")
+      "Cairo static library for the native build")
+  set(NATIVE_PIXMAN_LIBRARY "" CACHE FILEPATH
+      "pixman static library that the native Cairo links")
   set(NATIVE_BOOST_INCLUDE_DIR "" CACHE PATH
       "Boost 1.74 headers with the GCC/libstdc++/Linux config added")
   set(NATIVE_BOOST_IOSTREAMS_LIBRARY "" CACHE FILEPATH
       "Boost.Iostreams (gzip, zlib) built natively with -fno-exceptions")
-  foreach(_var NATIVE_CAIRO_INCLUDE_DIR NATIVE_CAIRO_LIBRARY
+  foreach(_var NATIVE_CAIRO_INCLUDE_DIR NATIVE_CAIRO_LIBRARY NATIVE_PIXMAN_LIBRARY
                NATIVE_BOOST_INCLUDE_DIR NATIVE_BOOST_IOSTREAMS_LIBRARY
                ZLIB_LIBRARY)
     if(NOT EXISTS "${${_var}}")
@@ -83,6 +86,7 @@ else()
 
   set(apl_LIBS
 	${NATIVE_CAIRO_LIBRARY}
+	${NATIVE_PIXMAN_LIBRARY}
 	${NATIVE_BOOST_IOSTREAMS_LIBRARY}
 	${ZLIB_LIBRARY}
   )
