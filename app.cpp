@@ -381,6 +381,11 @@ std::unique_ptr<nav_msgs::msg::OccupancyGrid> CreateOccupancyGridMsg(
 
 void DrawAndPublish(mros2::Publisher &map_ready_pub)
 {
+  // Draw breakdown (2026-12-17): draw_start -> draw_lock_acquired is the wait
+  // for mutex_, -> paint_done is PaintSubmapSlices (value: submap count),
+  // -> grid_convert_start includes the map_ready publish, and
+  // -> occupancy_grid_generated is CreateOccupancyGridMsg.
+  WriteMetric("draw_start", g_current_submap_list_seq.load(), 0, -1, -1, 0);
   absl::MutexLock locker(&mutex_); //carto依存
   if (submap_slices_.empty() || last_frame_id_.empty())
   {
@@ -388,12 +393,15 @@ void DrawAndPublish(mros2::Publisher &map_ready_pub)
     return;
   }
   const uint64_t source_submap_list_seq = g_current_submap_list_seq.load();
+  WriteMetric("draw_lock_acquired", source_submap_list_seq, 0, -1, -1, 0);
 
   // 複数のサブマップを一つのOccupancyGridに描画する
   printf("[DrawAndPublish] PaintSubmapSlices start: submaps=%zu resolution=%lf\n",
          submap_slices_.size(), resolution_);
   auto painted_slices = PaintSubmapSlices(submap_slices_, resolution_); // carto依存
   printf("[DrawAndPublish] PaintSubmapSlices end\n");
+  WriteMetric("paint_done", source_submap_list_seq, 0, -1, -1,
+              submap_slices_.size());
 
   if (source_submap_list_seq != 0 &&
       g_last_map_ready_submap_list_seq.load() != source_submap_list_seq)
@@ -409,6 +417,7 @@ void DrawAndPublish(mros2::Publisher &map_ready_pub)
     }
   }
 
+  WriteMetric("grid_convert_start", source_submap_list_seq, 0, -1, -1, 0);
   printf("[DrawAndPublish] CreateOccupancyGridMsg start\n");
   std::unique_ptr<nav_msgs::msg::OccupancyGrid> msg_ptr =
       CreateOccupancyGridMsg(painted_slices, resolution_, last_frame_id_,
