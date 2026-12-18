@@ -91,3 +91,13 @@ else()
 	${ZLIB_LIBRARY}
   )
 endif()
+
+# Optimization for the app sources only (app.cpp, submap_painter.cc,
+# boost_throw.cc). Set per source file: mros2 is an INTERFACE library, so the
+# mROS 2 and embeddedRTPS sources are compiled in the same target and must keep
+# the top-level "-g -O0". Source-file options come after it on the command
+# line, so e.g. -O2 here wins. Empty keeps the old build.
+set(OGN_APP_OPT "" CACHE STRING "Optimization flags for the app sources, e.g. -O2")
+if(OGN_APP_OPT)
+  set_source_files_properties(${apl_SRCS} PROPERTIES COMPILE_OPTIONS "${OGN_APP_OPT}")
+endif()
