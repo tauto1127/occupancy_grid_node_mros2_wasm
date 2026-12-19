@@ -42,22 +42,11 @@ void handleSubmapListWrapper(cartographer_ros_msgs::msg::SubmapList *msg)
 // 出力ファイルの fd。main 冒頭（socket/スレッド起動前＝path_open が安全な時点）で
 // 1回だけ open し、DrawAndPublish では write で上書きする。
 int g_out_fd = -1;
-int g_health_fd = -1;
 int g_metrics_fd = -1;
-std::mutex g_health_mutex;
 std::mutex g_metrics_mutex;
 
-// Keep the transport/service/publish pipeline observable even when an old map
-// continues to be written.  Each counter is advanced only after its stage has
-// completed, so the last changing counter identifies where processing stopped.
+// Counts SubmapList callbacks; gives each list its sequence number.
 std::atomic<uint64_t> g_submap_list_callbacks{0};
-std::atomic<uint64_t> g_service_requests{0};
-std::atomic<uint64_t> g_service_replies{0};
-std::atomic<uint64_t> g_service_timeouts{0};
-std::atomic<uint64_t> g_service_deserialized{0};
-std::atomic<uint64_t> g_textures_applied{0};
-std::atomic<uint64_t> g_grid_files_written{0};
-std::atomic<size_t> g_last_service_reply_bytes{0};
 // A sequence identifies one fully applied SubmapList state.  The metrics CSV
 // uses it to associate a submap query and a later map write with its input.
 std::atomic<uint64_t> g_current_submap_list_seq{0};
@@ -232,57 +221,6 @@ void WriteMetricsMeta()
   close(fd);
 }
 
-void WriteHealthSnapshot(const char *stage)
-{
-  if (g_health_fd < 0)
-  {
-    return;
-  }
-
-  char health[512];
-  const int written = snprintf(
-      health, sizeof(health),
-      "stage=%s\n"
-      "tick_ms=%u\n"
-      "submap_list_callbacks=%llu\n"
-      "service_requests=%llu\n"
-      "service_replies=%llu\n"
-      "service_timeouts=%llu\n"
-      "service_deserialized=%llu\n"
-      "textures_applied=%llu\n"
-      "grid_files_written=%llu\n"
-      "last_service_reply_bytes=%zu\n",
-      stage, static_cast<unsigned>(osKernelGetTickCount()),
-      static_cast<unsigned long long>(g_submap_list_callbacks.load()),
-      static_cast<unsigned long long>(g_service_requests.load()),
-      static_cast<unsigned long long>(g_service_replies.load()),
-      static_cast<unsigned long long>(g_service_timeouts.load()),
-      static_cast<unsigned long long>(g_service_deserialized.load()),
-      static_cast<unsigned long long>(g_textures_applied.load()),
-      static_cast<unsigned long long>(g_grid_files_written.load()),
-      g_last_service_reply_bytes.load());
-  if (written <= 0)
-  {
-    return;
-  }
-
-  std::lock_guard<std::mutex> lock(g_health_mutex);
-  lseek(g_health_fd, 0, SEEK_SET);
-  ftruncate(g_health_fd, 0);
-  size_t offset = 0;
-  const size_t length = static_cast<size_t>(written);
-  while (offset < length)
-  {
-    const ssize_t n = write(g_health_fd, health + offset, length - offset);
-    if (n <= 0)
-    {
-      return;
-    }
-    offset += static_cast<size_t>(n);
-  }
-  fsync(g_health_fd);
-}
-
 /*クラス内変数の定義*/
 absl::Mutex mutex_;
 std::map<SubmapId, SubmapSlice> submap_slices_ GUARDED_BY(mutex_);
@@ -322,17 +260,13 @@ std::unique_ptr<::cartographer::io::SubmapTextures> FetchSubmapTextures(
 
   uint32_t request_id = 0;
   auto response = client.async_send_request(msg_req, &request_id);
-  g_service_requests.fetch_add(1);
   WriteMetric(kSubmapQueryRequestSent, submap_list_seq, request_id,
               submap_id.trajectory_id, submap_id.submap_index, 0);
-  WriteHealthSnapshot("service_request_sent");
   if (response.wait_for(timeout) != std::future_status::ready)
   {
-    g_service_timeouts.fetch_add(1);
     WriteMetric(kSubmapQueryTimeout, submap_list_seq, request_id,
                 submap_id.trajectory_id, submap_id.submap_index,
                 static_cast<size_t>(timeout.count()));
-    WriteHealthSnapshot("service_timeout");
     printf("[FetchSubmapTextures] service timeout: request_id=%u timeout_ms=%lld\n",
            request_id, static_cast<long long>(timeout.count()));
     mros2::cancel_service_request(request_id);
@@ -341,12 +275,9 @@ std::unique_ptr<::cartographer::io::SubmapTextures> FetchSubmapTextures(
 
   cartographer_ros_msgs::msg::SubmapQuery_Response msg_test;
   const std::vector<uint8_t> response_frame = response.get();
-  g_service_replies.fetch_add(1);
-  g_last_service_reply_bytes.store(response_frame.size());
   WriteMetric(kSubmapQueryResponseReceived, submap_list_seq, request_id,
               submap_id.trajectory_id, submap_id.submap_index,
               response_frame.size());
-  WriteHealthSnapshot("service_reply_received");
   if (response_frame.size() < 4)
   {
     printf("[FetchSubmapTextures] invalid service response: size=%zu\n",
@@ -354,8 +285,6 @@ std::unique_ptr<::cartographer::io::SubmapTextures> FetchSubmapTextures(
     return nullptr;
   }
   msg_test.copyFromBuf(&response_frame[4]);
-  g_service_deserialized.fetch_add(1);
-  WriteHealthSnapshot("service_reply_deserialized");
 
   // check status
   if (msg_test.status.code != 0 ||
@@ -530,10 +459,8 @@ void DrawAndPublish(mros2::Publisher &map_ready_pub)
     off += (size_t)n;
   }
   fsync(g_out_fd);
-  g_grid_files_written.fetch_add(1);
   WriteMetric(kMapFileWriteComplete, source_submap_list_seq, 0, -1, -1,
               off);
-  WriteHealthSnapshot("grid_file_written");
   FlushMetrics();
 }
 
@@ -545,14 +472,6 @@ int main(int argc, char *argv[])
   if (g_out_fd < 0) {
     fprintf(stderr, "[occupancy_grid_node] cannot open /tmp/mROS2-data.txt"
             " (errno=%d) -- iwasm を --dir=/tmp 付きで起動しているか確認\n", errno);
-  }
-  g_health_fd = open("/tmp/occupancy_grid_node_health.txt",
-                     O_WRONLY | O_CREAT | O_TRUNC, 0644);
-  if (g_health_fd < 0) {
-    fprintf(stderr, "[occupancy_grid_node] cannot open health file (errno=%d)\n",
-            errno);
-  } else {
-    WriteHealthSnapshot("boot");
   }
   g_metrics_fd = open("/tmp/occupancy_grid_node_metrics.bin",
                       O_WRONLY | O_CREAT | O_TRUNC, 0644);
@@ -593,7 +512,6 @@ int main(int argc, char *argv[])
     const uint64_t submap_list_seq = g_submap_list_callbacks.fetch_add(1) + 1;
     WriteMetric(kSubmapListReceived, submap_list_seq, 0, -1, -1,
                 msg->submap.size());
-    WriteHealthSnapshot("submap_list_deserialized");
     // osDelay(10);
     absl::MutexLock locker(&mutex_);
 
@@ -679,8 +597,6 @@ int main(int argc, char *argv[])
           fetched_texture->pixels.intensity, fetched_texture->pixels.alpha,
           fetched_texture->width, fetched_texture->height,
           &submap_slice.cairo_data);
-      g_textures_applied.fetch_add(1);
-      WriteHealthSnapshot("texture_applied");
     } // msg->submap分のループ
 
     // Delete all submaps that didn't appear in the message.
