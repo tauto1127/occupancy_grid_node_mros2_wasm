@@ -504,10 +504,12 @@ int main(int argc, char *argv[])
   MROS2_INFO("ready to pub/sub message\r\n");
   const auto service_timeout = std::chrono::seconds(2);
 
-  handleSubmapList =
+  // Applies one SubmapList to submap_slices_ under mutex_; returns false when
+  // the list is empty and nothing was applied.
+  const auto applySubmapList =
       [&client, service_timeout](  // submap_slices_ is global; not captured
           cartographer_ros_msgs::msg::SubmapList *msg)
-      -> void
+      -> bool
   {
     const uint64_t submap_list_seq = g_submap_list_callbacks.fetch_add(1) + 1;
     WriteMetric(kSubmapListReceived, submap_list_seq, 0, -1, -1,
@@ -522,7 +524,7 @@ int main(int argc, char *argv[])
 
     if (msg->submap.size() == 0)
     {
-      return;
+      return false;
     }
 
     // Keep track of submap IDs that don't appear in the message anymore.
@@ -613,19 +615,30 @@ int main(int argc, char *argv[])
     g_current_header_nanosec.store(msg->nanosec);
     WriteMetric(kSubmapListApplied, submap_list_seq, 0, -1, -1,
                 submap_slices_.size());
+    return true;
+  };
+
+  // Serial draw (2026-12-19): draw right after each applied SubmapList, in the
+  // subscription's callback thread, instead of a 1 s draw loop in main.
+  // applySubmapList has released mutex_ when it returns (absl::Mutex is a
+  // std::mutex here and DrawAndPublish takes it again). Lists that arrive
+  // while this runs wait in mROS 2's one-message slot; a newer one replaces
+  // an older one there.
+  handleSubmapList =
+      [&applySubmapList, &map_ready_pub](
+          cartographer_ros_msgs::msg::SubmapList *msg) -> void
+  {
+    if (applySubmapList(msg))
+    {
+      DrawAndPublish(map_ready_pub);
+    }
   };
 
   mros2::wait_service(1); // ertps内で照合をmrosgawani
   mros2::Subscriber sub = node.create_subscription<cartographer_ros_msgs::msg::SubmapList>("submap_list", 10, handleSubmapListWrapper);
 
-  // osDelay(10000);
-
-  for (int i = 0; i < 2000; i++)
-  {
-    DrawAndPublish(map_ready_pub);
-    osDelay(1000);
-  }
-
+  // main never returns from spin(), so the lambdas and publishers captured by
+  // reference above stay valid.
   mros2::spin();
   return 0;
 }
