@@ -10,6 +10,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <unistd.h>
+#include <time.h>
 #include <chrono>
 #include <atomic>
 #include <map>
@@ -30,39 +31,6 @@
 using ::cartographer::io::PaintSubmapSlicesResult;
 using ::cartographer::io::SubmapSlice;
 using ::cartographer::mapping::SubmapId;
-
-void userCallback(cartographer_ros_msgs::msg::SubmapList *msg)
-{
-  printf("subscribed msg cartographer_ros_msgs::msg::SubmapList\n");
-  // printf("subscribed msg: '%s'\r\n", msg->data.c_str());
-  // printf("subscribed msg: 'data.size: %d'\r\n", msg->data.size());
-  // printf("subscribed msg: '%d'\r\n", msg->msg_size);
-  // printf("subscribed msg: 'data[i]: %d'\r\n", msg->data[1]);
-  printf("subscribed msg: 'sec: %d'\r\n", msg->sec);
-  printf("subscribed msg: 'nanosec: %d'\r\n", msg->nanosec);
-  printf("subscribed msg: 'frame_id: %s'\r\n", msg->frame_id.c_str());
-
-  printf("submap size: %d\n", msg->submap.size());
-  for (int i = 0; i < msg->submap.size(); i++)
-  {
-    printf("submap[%d]:\n", i);
-    printf("trajectory_id: %d\n", msg->submap[i].trajectory_id);
-    printf("submap_index: %d\n", msg->submap[i].submap_index);
-    printf("submap_version: %d\n", msg->submap[i].submap_version);
-    printf("pose:\n");
-    printf("position_x: %lf\n", msg->submap[i].pose.position.x);
-    printf("position_y: %lf\n", msg->submap[i].pose.position.y);
-    printf("position_z: %lf\n", msg->submap[i].pose.position.z);
-    printf("orientation_x: %lf\n", msg->submap[i].pose.orientation.x);
-    printf("orientation_y: %lf\n", msg->submap[i].pose.orientation.y);
-    printf("orientation_z: %lf\n", msg->submap[i].pose.orientation.z);
-    printf("orientation_w: %lf\n", msg->submap[i].pose.orientation.w);
-    printf("is_frozen: %d\n", msg->submap[i].is_frozen);
-  }
-  // // 20秒ストップ
-  // osDelay(20000);
-  osDelay(3000);
-}
 
 std::function<void(cartographer_ros_msgs::msg::SubmapList *)> handleSubmapList;
 
@@ -121,7 +89,96 @@ std::string MakeMapReadyPayload(const int32_t header_sec,
   return payload;
 }
 
-void WriteMetric(const char *event, uint64_t submap_list_seq,
+// Metric events (2026-12-19). Each event is a fixed 40-byte binary record with
+// a CLOCK_MONOTONIC timestamp in ns, kept in memory and written to
+// /tmp/occupancy_grid_node_metrics.bin in blocks: after each draw and when the
+// buffer is full. Text formatting cost about 60 us per row on chiwawa and the
+// old ms tick (CLOCK_REALTIME) was too coarse for the native steps
+// (bench/metricfmt-20261219 of the 2026-12-14 experiment). The .meta file
+// written at start names the events and the record layout; the experiment's
+// scripts turn both into the old CSV columns.
+// The list order fixes each event's id in the file: append new events only.
+#define OGN_METRIC_EVENTS(X)                                      \
+  X(kSubmapListReceived, "submap_list_received")                  \
+  X(kSubmapQueryRequestSent, "submap_query_request_sent")         \
+  X(kSubmapQueryTimeout, "submap_query_timeout")                  \
+  X(kSubmapQueryResponseReceived, "submap_query_response_received") \
+  X(kSubmapQueryComplete, "submap_query_complete")                \
+  X(kSubmapListApplied, "submap_list_applied")                    \
+  X(kDrawStart, "draw_start")                                     \
+  X(kDrawLockAcquired, "draw_lock_acquired")                      \
+  X(kPaintDone, "paint_done")                                     \
+  X(kGridConvertStart, "grid_convert_start")                      \
+  X(kOccupancyGridGenerated, "occupancy_grid_generated")          \
+  X(kMapReady64bPublished, "map_ready_64b_published")             \
+  X(kMapFileWriteComplete, "map_file_write_complete")
+
+enum MetricEvent : uint16_t
+{
+#define OGN_METRIC_ENUM(id, name) id,
+  OGN_METRIC_EVENTS(OGN_METRIC_ENUM)
+#undef OGN_METRIC_ENUM
+};
+
+const char *const kMetricEventNames[] = {
+#define OGN_METRIC_NAME(id, name) name,
+    OGN_METRIC_EVENTS(OGN_METRIC_NAME)
+#undef OGN_METRIC_NAME
+};
+
+struct MetricRecord
+{
+  uint64_t t_ns; // CLOCK_MONOTONIC
+  uint64_t submap_list_seq;
+  uint64_t value;
+  uint32_t request_id;
+  int32_t submap_index;
+  int16_t trajectory_id;
+  uint16_t event;
+  uint32_t reserved;
+};
+static_assert(sizeof(MetricRecord) == 40, "metrics .meta describes 40 bytes");
+
+constexpr size_t kMetricBufferRecords = 1024;
+MetricRecord g_metric_buffer[kMetricBufferRecords];
+size_t g_metric_count = 0; // guarded by g_metrics_mutex
+
+uint64_t ClockNs(clockid_t clock)
+{
+  struct timespec ts;
+  clock_gettime(clock, &ts);
+  return static_cast<uint64_t>(ts.tv_sec) * 1000000000ull +
+         static_cast<uint64_t>(ts.tv_nsec);
+}
+
+void FlushMetricsLocked()
+{
+  const char *data = reinterpret_cast<const char *>(g_metric_buffer);
+  const size_t length = g_metric_count * sizeof(MetricRecord);
+  g_metric_count = 0;
+  size_t offset = 0;
+  while (offset < length)
+  {
+    const ssize_t n = write(g_metrics_fd, data + offset, length - offset);
+    if (n <= 0)
+    {
+      return;
+    }
+    offset += static_cast<size_t>(n);
+  }
+}
+
+void FlushMetrics()
+{
+  if (g_metrics_fd < 0)
+  {
+    return;
+  }
+  std::lock_guard<std::mutex> lock(g_metrics_mutex);
+  FlushMetricsLocked();
+}
+
+void WriteMetric(MetricEvent event, uint64_t submap_list_seq,
                  uint32_t request_id, int trajectory_id, int submap_index,
                  size_t value)
 {
@@ -130,29 +187,49 @@ void WriteMetric(const char *event, uint64_t submap_list_seq,
     return;
   }
 
-  char row[256];
-  const int written = snprintf(
-      row, sizeof(row), "%u,%s,%llu,%u,%d,%d,%zu\n",
-      static_cast<unsigned>(osKernelGetTickCount()), event,
-      static_cast<unsigned long long>(submap_list_seq), request_id,
-      trajectory_id, submap_index, value);
-  if (written <= 0)
+  const MetricRecord record{ClockNs(CLOCK_MONOTONIC),
+                            submap_list_seq,
+                            static_cast<uint64_t>(value),
+                            request_id,
+                            static_cast<int32_t>(submap_index),
+                            static_cast<int16_t>(trajectory_id),
+                            static_cast<uint16_t>(event),
+                            0};
+  std::lock_guard<std::mutex> lock(g_metrics_mutex);
+  g_metric_buffer[g_metric_count++] = record;
+  if (g_metric_count == kMetricBufferRecords)
   {
+    FlushMetricsLocked();
+  }
+}
+
+// Written once at start, before the threads: names and layout for the
+// converter, and both clocks at the same moment.
+void WriteMetricsMeta()
+{
+  const int fd = open("/tmp/occupancy_grid_node_metrics.meta",
+                      O_WRONLY | O_CREAT | O_TRUNC, 0644);
+  if (fd < 0)
+  {
+    fprintf(stderr, "[occupancy_grid_node] cannot open metrics meta file (errno=%d)\n",
+            errno);
     return;
   }
-
-  std::lock_guard<std::mutex> lock(g_metrics_mutex);
-  size_t offset = 0;
-  const size_t length = static_cast<size_t>(written);
-  while (offset < length)
+  std::string meta =
+      "format=ogn-metrics-v1\n"
+      "record_bytes=40\n"
+      "record_struct=<QQQIihHI\n"
+      "record_fields=t_ns,submap_list_seq,value,request_id,submap_index,"
+      "trajectory_id,event,reserved\n"
+      "clock=CLOCK_MONOTONIC\n";
+  meta += "start_monotonic_ns=" + std::to_string(ClockNs(CLOCK_MONOTONIC)) + "\n";
+  meta += "start_realtime_ns=" + std::to_string(ClockNs(CLOCK_REALTIME)) + "\n";
+  for (size_t i = 0; i < sizeof(kMetricEventNames) / sizeof(kMetricEventNames[0]); i++)
   {
-    const ssize_t n = write(g_metrics_fd, row + offset, length - offset);
-    if (n <= 0)
-    {
-      return;
-    }
-    offset += static_cast<size_t>(n);
+    meta += "event." + std::to_string(i) + "=" + kMetricEventNames[i] + "\n";
   }
+  write(fd, meta.data(), meta.size());
+  close(fd);
 }
 
 void WriteHealthSnapshot(const char *stage)
@@ -242,19 +319,17 @@ std::unique_ptr<::cartographer::io::SubmapTextures> FetchSubmapTextures(
   msg_req.trajectory_id = submap_id.trajectory_id;
   msg_req.submap_index = submap_id.submap_index;
   // msg->submap[i].trajectory_id;
-  printf("service client msg: [submap_id] trajectory_id: '%d' + submap_index: '%d'\r\n", submap_id.trajectory_id, submap_id.submap_index);
 
   uint32_t request_id = 0;
   auto response = client.async_send_request(msg_req, &request_id);
   g_service_requests.fetch_add(1);
-  WriteMetric("submap_query_request_sent", submap_list_seq, request_id,
+  WriteMetric(kSubmapQueryRequestSent, submap_list_seq, request_id,
               submap_id.trajectory_id, submap_id.submap_index, 0);
   WriteHealthSnapshot("service_request_sent");
-  printf("future.get() start\r\n");
   if (response.wait_for(timeout) != std::future_status::ready)
   {
     g_service_timeouts.fetch_add(1);
-    WriteMetric("submap_query_timeout", submap_list_seq, request_id,
+    WriteMetric(kSubmapQueryTimeout, submap_list_seq, request_id,
                 submap_id.trajectory_id, submap_id.submap_index,
                 static_cast<size_t>(timeout.count()));
     WriteHealthSnapshot("service_timeout");
@@ -263,13 +338,12 @@ std::unique_ptr<::cartographer::io::SubmapTextures> FetchSubmapTextures(
     mros2::cancel_service_request(request_id);
     return nullptr;
   }
-  printf("future.get() end\r\n");
 
   cartographer_ros_msgs::msg::SubmapQuery_Response msg_test;
   const std::vector<uint8_t> response_frame = response.get();
   g_service_replies.fetch_add(1);
   g_last_service_reply_bytes.store(response_frame.size());
-  WriteMetric("submap_query_response_received", submap_list_seq, request_id,
+  WriteMetric(kSubmapQueryResponseReceived, submap_list_seq, request_id,
               submap_id.trajectory_id, submap_id.submap_index,
               response_frame.size());
   WriteHealthSnapshot("service_reply_received");
@@ -320,7 +394,7 @@ std::unique_ptr<::cartographer::io::SubmapTextures> FetchSubmapTextures(
         ToRigid3d(texture.slice_pose)});
   }
 
-  WriteMetric("submap_query_complete", submap_list_seq, request_id,
+  WriteMetric(kSubmapQueryComplete, submap_list_seq, request_id,
               submap_id.trajectory_id, submap_id.submap_index,
               response_msg->textures.size());
 
@@ -336,9 +410,6 @@ std::unique_ptr<nav_msgs::msg::OccupancyGrid> CreateOccupancyGridMsg(
   const int width = cairo_image_surface_get_width(painted_slices.surface.get()); // carto依存
   const int height =
       cairo_image_surface_get_height(painted_slices.surface.get());
-
-  // cairoの処理結果を表示
-  printf("cairo_image_surface_get_width: %d height: %d\n", width, height);
 
   occupancy_grid->nanosec = time;
   occupancy_grid->frame_id = frame_id;
@@ -385,7 +456,7 @@ void DrawAndPublish(mros2::Publisher &map_ready_pub)
   // for mutex_, -> paint_done is PaintSubmapSlices (value: submap count),
   // grid_convert_start -> occupancy_grid_generated is CreateOccupancyGridMsg,
   // and -> map_ready_64b_published is the map_ready publish (2026-12-19).
-  WriteMetric("draw_start", g_current_submap_list_seq.load(), 0, -1, -1, 0);
+  WriteMetric(kDrawStart, g_current_submap_list_seq.load(), 0, -1, -1, 0);
   absl::MutexLock locker(&mutex_); //carto依存
   if (submap_slices_.empty() || last_frame_id_.empty())
   {
@@ -393,23 +464,18 @@ void DrawAndPublish(mros2::Publisher &map_ready_pub)
     return;
   }
   const uint64_t source_submap_list_seq = g_current_submap_list_seq.load();
-  WriteMetric("draw_lock_acquired", source_submap_list_seq, 0, -1, -1, 0);
+  WriteMetric(kDrawLockAcquired, source_submap_list_seq, 0, -1, -1, 0);
 
   // 複数のサブマップを一つのOccupancyGridに描画する
-  printf("[DrawAndPublish] PaintSubmapSlices start: submaps=%zu resolution=%lf\n",
-         submap_slices_.size(), resolution_);
   auto painted_slices = PaintSubmapSlices(submap_slices_, resolution_); // carto依存
-  printf("[DrawAndPublish] PaintSubmapSlices end\n");
-  WriteMetric("paint_done", source_submap_list_seq, 0, -1, -1,
+  WriteMetric(kPaintDone, source_submap_list_seq, 0, -1, -1,
               submap_slices_.size());
 
-  WriteMetric("grid_convert_start", source_submap_list_seq, 0, -1, -1, 0);
-  printf("[DrawAndPublish] CreateOccupancyGridMsg start\n");
+  WriteMetric(kGridConvertStart, source_submap_list_seq, 0, -1, -1, 0);
   std::unique_ptr<nav_msgs::msg::OccupancyGrid> msg_ptr =
       CreateOccupancyGridMsg(painted_slices, resolution_, last_frame_id_,
                              last_timestamp_);
-  printf("[DrawAndPublish] CreateOccupancyGridMsg end\n");
-  WriteMetric("occupancy_grid_generated", source_submap_list_seq, 0, -1, -1,
+  WriteMetric(kOccupancyGridGenerated, source_submap_list_seq, 0, -1, -1,
               msg_ptr->data.size());
 
   // Notify once the occupancy grid is in memory and before the file write,
@@ -427,22 +493,11 @@ void DrawAndPublish(mros2::Publisher &map_ready_pub)
     {
       map_ready_pub.publish(map_ready);
       g_last_map_ready_submap_list_seq.store(source_submap_list_seq);
-      WriteMetric("map_ready_64b_published", source_submap_list_seq, 0, -1,
+      WriteMetric(kMapReady64bPublished, source_submap_list_seq, 0, -1,
                   -1, map_ready.data.size());
     }
   }
 
-  // for width height data
-  printf("*** msg_ptr->data[%d]: [", msg_ptr->data.size());
-  // for (int i = 0; i < msg_ptr->data.size(); i++)
-  // {
-  //   printf("%d,", msg_ptr->data[i]);
-  // }
-  printf("] ***\n");
-
-  printf("[DrawAndPublish]publishing msg: 'data.size: %d'\r\n", msg_ptr->data.size());
-  // msg_ptr->info.width,msg_ptr->info.height,msg_prt->info.resolutionの表示
-  printf("[DrawAndPublish]publishing msg: 'info.width: %d height: %d resolution: %lf'\r\n", msg_ptr->info.width, msg_ptr->info.height, msg_ptr->info.resolution);
   //  pub.publish(*msg_ptr);
 
   // 地図データを /tmp/mROS2-data.txt へ書き出す。
@@ -450,10 +505,10 @@ void DrawAndPublish(mros2::Publisher &map_ready_pub)
   // 後だと（fd テーブルロック競合で）ハングする。そこでファイルは main の冒頭で1回だけ
   // open 済み(g_out_fd)。ここでは lseek+ftruncate+write で上書きするだけ（write は健全）。
   if (g_out_fd < 0) {
+    FlushMetrics();
     return;
   }
   // 先に全内容を1本の文字列に組み立てる（write 回数を最小化）
-  printf("[DrawAndPublish] serialize output start\n");
   std::string out;
   out.reserve(msg_ptr->data.size() * 4 + 64);
   out += std::to_string(msg_ptr->info.width);  out += '\n';
@@ -465,9 +520,7 @@ void DrawAndPublish(mros2::Publisher &map_ready_pub)
     out += ',';
   }
   out += '\n';
-  printf("[DrawAndPublish] serialize output end: bytes=%zu\n", out.size());
 
-  printf("[DrawAndPublish] file overwrite start\n");
   lseek(g_out_fd, 0, SEEK_SET);
   ftruncate(g_out_fd, 0);
   size_t off = 0;
@@ -477,11 +530,11 @@ void DrawAndPublish(mros2::Publisher &map_ready_pub)
     off += (size_t)n;
   }
   fsync(g_out_fd);
-  printf("[DrawAndPublish] file overwrite end: written=%zu\n", off);
   g_grid_files_written.fetch_add(1);
-  WriteMetric("map_file_write_complete", source_submap_list_seq, 0, -1, -1,
+  WriteMetric(kMapFileWriteComplete, source_submap_list_seq, 0, -1, -1,
               off);
   WriteHealthSnapshot("grid_file_written");
+  FlushMetrics();
 }
 
 int main(int argc, char *argv[])
@@ -501,15 +554,13 @@ int main(int argc, char *argv[])
   } else {
     WriteHealthSnapshot("boot");
   }
-  g_metrics_fd = open("/tmp/occupancy_grid_node_metrics.csv",
+  g_metrics_fd = open("/tmp/occupancy_grid_node_metrics.bin",
                       O_WRONLY | O_CREAT | O_TRUNC, 0644);
   if (g_metrics_fd < 0) {
     fprintf(stderr, "[occupancy_grid_node] cannot open metrics file (errno=%d)\n",
             errno);
   } else {
-    static const char kMetricsHeader[] =
-        "tick_ms,event,submap_list_seq,request_id,trajectory_id,submap_index,value\n";
-    write(g_metrics_fd, kMetricsHeader, sizeof(kMetricsHeader) - 1);
+    WriteMetricsMeta();
   }
 
   netif_wasm_add(NETIF_IPADDR, NETIF_NETMASK);
@@ -540,7 +591,7 @@ int main(int argc, char *argv[])
       -> void
   {
     const uint64_t submap_list_seq = g_submap_list_callbacks.fetch_add(1) + 1;
-    WriteMetric("submap_list_received", submap_list_seq, 0, -1, -1,
+    WriteMetric(kSubmapListReceived, submap_list_seq, 0, -1, -1,
                 msg->submap.size());
     WriteHealthSnapshot("submap_list_deserialized");
     // osDelay(10);
@@ -551,17 +602,10 @@ int main(int argc, char *argv[])
     //   return;
     // }
 
-    printf("subscribed msg cartographer_ros_msgs::msg::SubmapList\n");
-    printf("subscribed msg: 'sec: %d'\r\n", msg->sec);
-    printf("subscribed msg: 'nanosec: %d'\r\n", msg->nanosec);
-    printf("subscribed msg: 'frame_id: %s'\r\n", msg->frame_id.c_str());
-    printf("submap size: %d\n", msg->submap.size());
     if (msg->submap.size() == 0)
     {
       return;
     }
-    printf("service publishing msg: [msg->submap[roop_count]] trajectory_id: '%d' + submap_index: '%d'\r\n", msg->submap[0].trajectory_id, msg->submap[0].submap_index);
-    printf("submap version: %d\n", msg->submap[0].submap_version);
 
     // Keep track of submap IDs that don't appear in the message anymore.
     std::set<SubmapId> submap_ids_to_delete;
@@ -571,10 +615,8 @@ int main(int argc, char *argv[])
     }
 
     // auto response = client.async_send_request(msg);
-    int roop_count = 0;
     for (const auto &submap_msg : msg->submap)
     {
-      printf("submap[%d]:\n", roop_count);
       const SubmapId id{submap_msg.trajectory_id, submap_msg.submap_index};
       submap_ids_to_delete.erase(id);
       // if ((submap_msg.is_frozen && !FLAGS_include_frozen_submaps) ||
@@ -598,7 +640,6 @@ int main(int argc, char *argv[])
           submap_msg.submap_version > fetched_version->second;
       if (!needs_texture)
       {
-        ++roop_count;
         continue;
       }
 
@@ -609,7 +650,6 @@ int main(int argc, char *argv[])
       if (last_query != last_submap_query_times_.end() &&
           now - last_query->second < kSubmapQueryMinInterval)
       {
-        ++roop_count;
         continue;
       }
       last_submap_query_times_[id] = now;
@@ -622,12 +662,9 @@ int main(int argc, char *argv[])
       if (fetched_textures == nullptr)
       {
         printf("----- fetched_textures == nullptr; retry on a later SubmapList -----\n");
-        ++roop_count;
         continue;
       }
       // CHECK(!fetched_textures->textures.empty());
-      // fetched_textures->versionをprint
-      printf("fetched_textures->version: %d\n", fetched_textures->version);
       submap_slice.version = fetched_textures->version;
       fetched_submap_versions_[id] = fetched_textures->version;
 
@@ -644,21 +681,6 @@ int main(int argc, char *argv[])
           &submap_slice.cairo_data);
       g_textures_applied.fetch_add(1);
       WriteHealthSnapshot("texture_applied");
-
-      // submap_slice_test.resolution
-      printf("[Testing]submap_slice.resolution: %lf\n", submap_slice.resolution);
-      // submap_sline_test.width, submap_sline_test.height
-      printf("[Testing]submap_slice.width: %d height: %d\n", submap_slice.width, submap_slice.height);
-
-      /*データが入ってるかテスト*/
-      const SubmapId id_test{0, 0};
-      SubmapSlice &submap_slice_test = submap_slices_[id_test];
-      // submap_slice_test.resolution
-      printf("[Testing]submap_slice_test.resolution: %lf\n", submap_slice_test.resolution);
-      // submap_sline_test.width, submap_sline_test.height
-      printf("[Testing]submap_slice_test.width: %d height: %d\n", submap_slice_test.width, submap_slice_test.height);
-
-      roop_count++;
     } // msg->submap分のループ
 
     // Delete all submaps that didn't appear in the message.
@@ -673,7 +695,7 @@ int main(int argc, char *argv[])
     g_current_submap_list_seq.store(submap_list_seq);
     g_current_header_sec.store(msg->sec);
     g_current_header_nanosec.store(msg->nanosec);
-    WriteMetric("submap_list_applied", submap_list_seq, 0, -1, -1,
+    WriteMetric(kSubmapListApplied, submap_list_seq, 0, -1, -1,
                 submap_slices_.size());
   };
 
@@ -682,17 +704,8 @@ int main(int argc, char *argv[])
 
   // osDelay(10000);
 
-  /*データが入ってるかテスト*/
-  const SubmapId id_test{0, 0};
-  SubmapSlice &submap_slice_test = submap_slices_[id_test];
-  // submap_slice_test.resolution
-  printf("[Testing-mainfunc]submap_slice_test.resolution: %lf\n", submap_slice_test.resolution);
-  // submap_sline_test.width, submap_sline_test.height
-  printf("[Testing-mainfunc]submap_slice_test.width: %d height: %d\n", submap_slice_test.width, submap_slice_test.height);
-
   for (int i = 0; i < 2000; i++)
   {
-    printf("roop_count: %d\n", i);
     DrawAndPublish(map_ready_pub);
     osDelay(1000);
   }

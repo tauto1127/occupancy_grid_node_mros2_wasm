@@ -53,3 +53,10 @@ set(OGN_APP_OPT "" CACHE STRING "Optimization flags for the app sources, e.g. -O
 if(OGN_APP_OPT)
   set_source_files_properties(${apl_SRCS} PROPERTIES COMPILE_OPTIONS "${OGN_APP_OPT}")
 endif()
+
+# mROS 2 logs at INFO and above (2026-12-19): MROS2_DEBUG printed several
+# lines per message and per service reply ("[MROS2LIB] message get ...",
+# "sequenceNumber_pub ..."), about 60 us each on chiwawa. The mros2 sources
+# are compiled in this directory (INTERFACE library), so the definition
+# reaches them; mros2/include/mros2/logging.h reads it.
+add_compile_definitions(MROS2_LOG_MIN_SEVERITY=1)
