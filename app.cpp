@@ -383,8 +383,8 @@ void DrawAndPublish(mros2::Publisher &map_ready_pub)
 {
   // Draw breakdown (2026-12-17): draw_start -> draw_lock_acquired is the wait
   // for mutex_, -> paint_done is PaintSubmapSlices (value: submap count),
-  // -> grid_convert_start includes the map_ready publish, and
-  // -> occupancy_grid_generated is CreateOccupancyGridMsg.
+  // grid_convert_start -> occupancy_grid_generated is CreateOccupancyGridMsg,
+  // and -> map_ready_64b_published is the map_ready publish (2026-12-19).
   WriteMetric("draw_start", g_current_submap_list_seq.load(), 0, -1, -1, 0);
   absl::MutexLock locker(&mutex_); //carto依存
   if (submap_slices_.empty() || last_frame_id_.empty())
@@ -403,6 +403,19 @@ void DrawAndPublish(mros2::Publisher &map_ready_pub)
   WriteMetric("paint_done", source_submap_list_seq, 0, -1, -1,
               submap_slices_.size());
 
+  WriteMetric("grid_convert_start", source_submap_list_seq, 0, -1, -1, 0);
+  printf("[DrawAndPublish] CreateOccupancyGridMsg start\n");
+  std::unique_ptr<nav_msgs::msg::OccupancyGrid> msg_ptr =
+      CreateOccupancyGridMsg(painted_slices, resolution_, last_frame_id_,
+                             last_timestamp_);
+  printf("[DrawAndPublish] CreateOccupancyGridMsg end\n");
+  WriteMetric("occupancy_grid_generated", source_submap_list_seq, 0, -1, -1,
+              msg_ptr->data.size());
+
+  // Notify once the occupancy grid is in memory and before the file write,
+  // as in the WACE 2026 cloud build (35ab25a6). The edge build (a17b0c0d),
+  // from which b9c40d4 ported this notice, sent it before
+  // CreateOccupancyGridMsg, leaving the grid conversion out of the latency.
   if (source_submap_list_seq != 0 &&
       g_last_map_ready_submap_list_seq.load() != source_submap_list_seq)
   {
@@ -414,17 +427,10 @@ void DrawAndPublish(mros2::Publisher &map_ready_pub)
     {
       map_ready_pub.publish(map_ready);
       g_last_map_ready_submap_list_seq.store(source_submap_list_seq);
+      WriteMetric("map_ready_64b_published", source_submap_list_seq, 0, -1,
+                  -1, map_ready.data.size());
     }
   }
-
-  WriteMetric("grid_convert_start", source_submap_list_seq, 0, -1, -1, 0);
-  printf("[DrawAndPublish] CreateOccupancyGridMsg start\n");
-  std::unique_ptr<nav_msgs::msg::OccupancyGrid> msg_ptr =
-      CreateOccupancyGridMsg(painted_slices, resolution_, last_frame_id_,
-                             last_timestamp_);
-  printf("[DrawAndPublish] CreateOccupancyGridMsg end\n");
-  WriteMetric("occupancy_grid_generated", source_submap_list_seq, 0, -1, -1,
-              msg_ptr->data.size());
 
   // for width height data
   printf("*** msg_ptr->data[%d]: [", msg_ptr->data.size());
